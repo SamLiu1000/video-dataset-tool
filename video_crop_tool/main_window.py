@@ -15,7 +15,24 @@ from dataclasses import dataclass
 from datetime import datetime
 
 from PySide6.QtCore import QEvent, QRectF, QSize, QTime, Qt, QThread, QTimer, Signal, QUrl
-from PySide6.QtGui import QBrush, QColor, QDoubleValidator, QDragEnterEvent, QDropEvent, QDesktopServices, QFont, QIcon, QKeySequence, QPainter, QPen, QPixmap, QShortcut
+from PySide6.QtGui import (
+    QBrush,
+    QColor,
+    QCursor,
+    QDoubleValidator,
+    QDragEnterEvent,
+    QDropEvent,
+    QDesktopServices,
+    QFont,
+    QFontMetrics,
+    QIcon,
+    QGuiApplication,
+    QKeySequence,
+    QPainter,
+    QPen,
+    QPixmap,
+    QShortcut,
+)
 from PySide6.QtWidgets import (
     QApplication,
     QComboBox,
@@ -32,6 +49,7 @@ from PySide6.QtWidgets import (
     QProgressBar,
     QPushButton,
     QSlider,
+    QSizePolicy,
     QSplitter,
     QSpinBox,
     QStyle,
@@ -110,7 +128,11 @@ class MainWindow(QWidget):
         self.setObjectName("mainWindow")
         self.setWindowTitle(tr("视频裁切工具 — AI 训练数据准备"))
         self.setAcceptDrops(True)
-        self.resize(1440, 900)
+        # 默认 1440×900，但按主屏可用区域（去掉任务栏）收敛：小屏/高缩放
+        # 笔记本上（如 1080p@150% 的有效桌面只有 1280×720）原尺寸会双向
+        # 超出屏幕，底部控件够不到。留 40px 边距避免四边贴死。
+        scr = QGuiApplication.primaryScreen().availableGeometry()
+        self.resize(min(1440, scr.width() - 40), min(900, scr.height() - 40))
 
         self.reader: _VideoMeta | None = None
         self.current_path: str = ""
@@ -152,6 +174,17 @@ class MainWindow(QWidget):
         self._preview_gain = 1.0        # 预览音量增益（1.0=100%，随音量滑块 0~600% 变动，af=volume）
         self._audio_track_ordinal = -1  # 当前选择的音轨（0 起音频流）；-1=默认
         self._audio_tracks: list[dict] = []  # 当前源视频的音频流元数据（ffprobe）
+        self._sub_track_ordinal = -1    # 当前字幕轨（0 起字幕流）；-1=关闭
+        self._sub_visibility = True     # 字幕可见性（仅预览；mpv sub-visibility）
+        self._fs_saved_vis: list = []   # 全屏前各控件的可见性记录（退出时精确还原）
+        self._fs_prev_state = None      # 进入全屏前的窗口状态（还原最大化/常规）
+        self._fs_timeline_index = 3     # 时间轴在中心列 layout 中的原位置
+        self._fs_poll = QTimer(self)    # 全屏悬浮条显隐轮询
+        self._fs_poll.setInterval(120)
+        self._fs_poll.timeout.connect(self._poll_fs_bar)
+        self._fs_status_timer = QTimer(self)   # 全屏状态文字自动清空
+        self._fs_status_timer.setSingleShot(True)
+        self._fs_status_timer.timeout.connect(lambda: self._fs_status_set(""))
         # 入点/出点小容器预览：后台 ffmpeg 抽帧（低清），seq 丢弃过期结果
         self._range_seq = 0
         self._range_req = None      # (path, in_sec, out_sec, seq)
@@ -299,6 +332,7 @@ class MainWindow(QWidget):
 
         # 中部：预览+时间轴 | 文件列表 | 参数设置（参数面板移到了最右）
         split = QSplitter(Qt.Horizontal)
+        self._split = split   # 全屏时隐藏两侧面板后 refresh() 让预览列吃满空间
         split.setHandleWidth(6)
 
         self.panel = LeftPanel()   # 参数设置面板：在 splitter 末尾 addWidget 落到最右侧
@@ -306,6 +340,7 @@ class MainWindow(QWidget):
         center = QWidget()
         center.setObjectName("centerPanel")
         c_lay = QVBoxLayout(center)
+        self._center_lay = c_lay   # 全屏退出时把时间轴放回原位用
         c_lay.setContentsMargins(10, 10, 10, 10)
         c_lay.setSpacing(8)
 
@@ -323,6 +358,24 @@ class MainWindow(QWidget):
         self.preview_reset_zoom_btn = self._btn(tr("重置缩放"))
         self.preview_reset_zoom_btn.setToolTip(tr("重置预览画面缩放"))
         pbar.addWidget(self.preview_reset_zoom_btn)
+        # 字幕：可见性开关(CC) + 轨道下拉。mpv 原生把字幕渲染进 --wid 视频画面，
+        # 预览直接可见；导出画面(ffmpeg 抽帧)不含字幕，见下拉 tooltip 说明。
+        self.sub_btn = self._btn(tr("CC"))
+        self.sub_btn.setCheckable(True)
+        self.sub_btn.setChecked(True)
+        self.sub_btn.setToolTip(tr("显示/隐藏字幕（仅预览画面）"))
+        pbar.addWidget(self.sub_btn)
+        self.sub_combo = QComboBox()
+        self.sub_combo.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToContents)
+        self.sub_combo.setEnabled(False)   # 载入含字幕轨的视频后启用
+        self.sub_combo.addItem(tr("无字幕"))
+        self.sub_combo.setToolTip(tr("选择预览的字幕轨道（仅影响预览；导出画面不含字幕）"))
+        pbar.addWidget(self.sub_combo)
+        # 全屏：预览画面（含裁切框/参考线浮层）铺满整屏，隐藏其余界面；Esc 退出
+        self.fullscreen_btn = self._btn(tr("全屏"))
+        self.fullscreen_btn.setToolTip(
+            tr("视频画面全屏（裁切框保留；鼠标移到底部出现时间轴/导出；Esc 退出）"))
+        pbar.addWidget(self.fullscreen_btn)
         pbar.addStretch(1)
         pbar.addWidget(self.src_label)
         c_lay.addLayout(pbar)
@@ -402,11 +455,61 @@ class MainWindow(QWidget):
         # 播放控制行包一层容器：QSS #toolRow 让该行所有控件字号缩小 50%
         tool_row_host = QWidget()
         tool_row_host.setObjectName("toolRow")
+        self.tool_row_host = tool_row_host   # 全屏退出时时间轴放回它之后
         tool_row_host.setLayout(trow)
         c_lay.addWidget(tool_row_host)
 
         self.timeline = TimelineWidget()
         c_lay.addWidget(self.timeline)
+
+        # 全屏底部悬浮条：视频全屏时鼠标移近屏幕底部出现（裁切条时间轴 + 导出）。
+        # 必须是独立顶层 Tool 窗口——mpv 原生子窗口永远盖在 Qt 子控件之上
+        # （与 CropOverlay 同理）；进入全屏时把时间轴临时移入，退出时放回 c_lay。
+        self._fs_bar = QWidget(self, Qt.Tool | Qt.FramelessWindowHint)
+        self._fs_bar.setObjectName("fsBar")
+        self._fs_bar.setAttribute(Qt.WA_StyledBackground, True)
+        self._fs_bar.setAttribute(Qt.WA_TranslucentBackground, True)
+        self._fs_bar.setFixedHeight(150)
+        fs_lay = QHBoxLayout(self._fs_bar)
+        # 时间轴宿主自带上下内边距；导出按钮与时间轴等高、贴满右侧全高，
+        # 背景与悬浮条融合（半透明同色系 + 一条细分隔线），不做成独立胶囊
+        fs_lay.setContentsMargins(12, 0, 0, 0)
+        fs_lay.setSpacing(0)
+        self._fs_bar_lay = fs_lay
+        self._fs_status_max = 480   # 状态文字超过该宽度即省略号截断
+        tl_host = QWidget()
+        self._fs_tl_lay = QHBoxLayout(tl_host)
+        self._fs_tl_lay.setContentsMargins(0, 10, 12, 10)
+        self._fs_tl_lay.addWidget(self.timeline)
+        fs_lay.addWidget(tl_host, 1)
+        # 全屏状态文字：替代底栏进度行与模态弹窗（模态会踢出全屏态）。
+        # 不进布局——浮在悬浮条左侧（飘窗式提示），不占时间轴/导出按钮的宽度，
+        # 否则时间轴变窄、导出按钮缩水，破坏悬浮条原有观感
+        self._fs_status = QLabel(self._fs_bar)
+        self._fs_status.setObjectName("fsStatus")
+        self._fs_status.setAlignment(Qt.AlignLeft | Qt.AlignVCenter)
+        self._fs_status.setAttribute(Qt.WA_TransparentForMouseEvents, True)
+        self._fs_status.hide()
+        self._fs_export_btn = QPushButton(tr("✂ 导出"))
+        self._fs_export_btn.setObjectName("fsExport")
+        self._fs_export_btn.setMinimumWidth(190)
+        self._fs_export_btn.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
+        self._fs_export_btn.setMaximumWidth(260)
+        self._fs_export_btn.setToolTip(tr("保持全屏，按当前入出点/裁切框导出"))
+        self._fs_export_btn.clicked.connect(self._export_from_fullscreen)
+        fs_lay.addWidget(self._fs_export_btn)
+        self._fs_bar.setStyleSheet(
+            "QWidget#fsBar { background: rgba(14,16,22,150);"
+            " border-top: 1px solid rgba(255,255,255,32); }"
+            "QLabel#fsStatus { color: rgba(238,242,250,235); font-size: 13px;"
+            " background: rgba(18,22,32,205); border-radius: 8px;"
+            " padding: 6px 14px; }"
+            "QPushButton#fsExport { background: rgba(10,132,255,72);"
+            " color: #f0f2f7; border: none; border-left: 1px solid rgba(255,255,255,36);"
+            " border-radius: 0px; font-size: 14px; }"
+            "QPushButton#fsExport:hover { background: rgba(10,132,255,120); }"
+            "QPushButton#fsExport:pressed { background: rgba(10,132,255,160); }")
+        self._fs_bar.hide()
 
         # 入点/出点小容器：分别显示选区首帧/尾帧（低清，后台 ffmpeg 抽帧）
         tinfo = QHBoxLayout()
@@ -487,7 +590,9 @@ class MainWindow(QWidget):
         # 右侧文件列表：固定宽度，与其他栏高度对齐，支持 名称/大图 视图
         right = QWidget()
         right.setObjectName("rightPanel")
-        right.setFixedWidth(232)
+        # 默认 232；小屏下允许压缩到 140（文件名换行/省略号兜底），保持窗口可收窄
+        right.setMinimumWidth(140)
+        right.setMaximumWidth(232)
         r_lay = QVBoxLayout(right)
         r_lay.setContentsMargins(10, 10, 10, 10)
         r_lay.setSpacing(6)
@@ -546,7 +651,7 @@ class MainWindow(QWidget):
         split.setStretchFactor(0, 1)   # 预览+时间轴：弹性伸缩
         split.setStretchFactor(1, 0)   # 文件列表：固定宽
         split.setStretchFactor(2, 0)   # 参数设置：固定宽
-        split.setSizes([940, 232, 248])
+        split.setSizes([940, 232, 290])   # 参数面板初始=内容宽(290)，可拖窄到200
         root.addWidget(split, 1)
 
         # 底部：状态/进度合并为一行；常驻显示（不自动隐藏），避免界面布局跳动
@@ -606,6 +711,12 @@ class MainWindow(QWidget):
         self.panel.sizes_changed.connect(self.preview.set_export_size)
         self.panel.swap_btn.clicked.connect(self._swap_wh)
         self.panel.audio_track_combo.currentIndexChanged.connect(self._on_audio_track_changed)
+        self.sub_combo.currentIndexChanged.connect(self._on_sub_combo_changed)
+        self.sub_btn.toggled.connect(self._on_sub_visibility_toggled)
+        self.fullscreen_btn.clicked.connect(self._toggle_fullscreen)
+        # Esc 退出全屏（常驻快捷键，非全屏时按 Esc 无副作用）
+        self._esc_shortcut = QShortcut(QKeySequence(Qt.Key_Escape), self)
+        self._esc_shortcut.activated.connect(self._exit_fullscreen)
         self.panel.audio_gain_spin.valueChanged.connect(self._on_export_gain)
         self.panel.keep_ratio_chk.toggled.connect(self.preview.set_keep_scale)
         self.panel.keep_size_chk.toggled.connect(self.preview.set_keep_size)
@@ -634,7 +745,8 @@ class MainWindow(QWidget):
 
         # ---- 窗口级快捷键 ----
         # 之前快捷键只在 PreviewWidget 获得焦点时生效，点过列表/时间轴后空格就失灵了
-        from PySide6.QtGui import QShortcut
+        # （QShortcut 用模块顶层的导入；此处曾有过局部 import，会把整函数的名字
+        # 遮蔽成局部变量，导致更早创建的 Esc 快捷键报 UnboundLocalError）
         self._sc = [
             ("Space", lambda: self.toggle_play()),
             ("Left", lambda: self._shortcut_step(-1)),
@@ -655,10 +767,54 @@ class MainWindow(QWidget):
         b.setCursor(Qt.PointingHandCursor)
         return b
 
+    def _show_bottom_row(self) -> None:
+        """显示底部进度行。全屏时保持隐藏——底行一显示就会触发窗口重排，
+        预览随之改尺寸（mpv 原生窗口 resize），画面出现抖动。"""
+        if not self.isFullScreen():
+            self.bottom_row.setVisible(True)
+
+    def _fs_status_set(self, text: str) -> None:
+        """全屏悬浮条上的状态飘窗（长文本省略号截断，完整内容进 tooltip）。"""
+        if not text:
+            self._fs_status.hide()
+            self._fs_status.setText("")
+            return
+        # 可用宽度：悬浮条宽 - 导出按钮 - 两侧留白（不挤压时间轴，因为不参与布局）
+        avail = max(160, min(self._fs_status_max,
+                             self._fs_bar.width() - self._fs_export_btn.width() - 44))
+        fm = self._fs_status.fontMetrics()
+        self._fs_status.setText(fm.elidedText(text, Qt.ElideRight, avail - 28))
+        self._fs_status.setToolTip(text)
+        self._fs_status.adjustSize()
+        self._fs_status.move(14, (self._fs_bar.height() - self._fs_status.height()) // 2)
+        self._fs_status.show()
+        self._fs_status.raise_()
+
+    def _fs_status_show(self, text: str, msec: int = 6000) -> None:
+        if not self.isFullScreen():
+            return
+        self._fs_status_set(text)
+        self._fs_status_timer.start(msec)
+
+    def _notice(self, text: str, title: str = "", warn: bool = False) -> None:
+        """提示：全屏下不用模态弹窗（弹窗会把窗口踢出全屏、界面全部复原，
+        看起来就是"全屏被打破"），改用悬浮条状态文字。"""
+        if self.isFullScreen():
+            self._fs_status_show(text, 9000)
+            return
+        if warn:
+            QMessageBox.warning(self, title or tr("提示"), text)
+        else:
+            QMessageBox.information(self, title or tr("提示"), text)
+
     def _msg(self, text: str, msec: int = 5000) -> None:
-        """状态文字显示在底部进度行左侧，超时后整行收起"""
+        """状态文字：常规下显示在底部进度行左侧；全屏时显示在悬浮条的飘窗上
+        （底行此时不能显示，一显示就重排、画面抖动）。"""
         self.progress_label.setText(text)
-        self.bottom_row.setVisible(True)
+        if self.isFullScreen():
+            self._fs_status_show(text, msec)
+        else:
+            self.bottom_row.setVisible(True)
         self._msg_timer.start(msec)
 
     def _hide_bottom_if_idle(self) -> None:
@@ -670,7 +826,10 @@ class MainWindow(QWidget):
     # ------------------------------------------------------------------
     # 预设尺寸（持久化到 JSON，重启保留）
     # ------------------------------------------------------------------
-    _PRESET_KEY = "presets"   # 设置键：以 "WxH" 字符串存列表
+    _PRESET_KEY = "presets_v2"   # 设置键：以 "WxH" 字符串存列表（v2：旧 presets 列表
+                                 # 作废不迁移，内置仅剩 720×1080 一个）
+
+    _BUILTIN_PRESETS = [(720, 1080)]   # 内置预设（右键不可删）
 
     _LANG_KEY = "lang"   # 设置键：语言 "zh"/"en"
     _OUTDIR_KEY = "out_dir"   # 设置键：保存位置（输出目录）
@@ -718,9 +877,9 @@ class MainWindow(QWidget):
             pass
 
     def _init_presets(self) -> None:
-        builtin = [(480, 360), (512, 512), (640, 360), (854, 480)]
         saved = self._load_saved_presets()
-        self._presets = builtin + [p for p in saved if p not in builtin]
+        self._presets = list(self._BUILTIN_PRESETS) + [
+            p for p in saved if p not in self._BUILTIN_PRESETS]
         self._rebuild_presets()
 
     def _rebuild_presets(self) -> None:
@@ -736,7 +895,10 @@ class MainWindow(QWidget):
             b.clicked.connect(lambda _=False, w=w, h=h: self._apply_preset(w, h))
             b.setContextMenuPolicy(Qt.CustomContextMenu)
             b.customContextMenuRequested.connect(lambda _p, w=w, h=h: self._remove_preset(w, h))
-            grid.addWidget(b, i // 2, i % 2)
+            if len(self._presets) == 1:
+                grid.addWidget(b, 0, 0, 1, 2)   # 仅一个预设时铺满整行
+            else:
+                grid.addWidget(b, i // 2, i % 2)
 
     def _apply_preset(self, w: int, h: int) -> None:
         if self.reader:
@@ -752,7 +914,7 @@ class MainWindow(QWidget):
             self._rebuild_presets()
 
     def _remove_preset(self, w: int, h: int) -> None:
-        if (w, h) in self._presets and (w, h) not in ((480, 360), (512, 512), (640, 360), (854, 480)):
+        if (w, h) in self._presets and (w, h) not in self._BUILTIN_PRESETS:
             self._presets.remove((w, h))
             self._save_presets()
             self._rebuild_presets()
@@ -821,7 +983,7 @@ class MainWindow(QWidget):
         item.setToolTip(path)
         if self._view_mode == "name":
             item.setText(os.path.basename(path))
-            item.setTextAlignment(Qt.AlignCenter)
+            item.setTextAlignment(Qt.AlignLeft | Qt.AlignVCenter)
             # 行高交给 _NameWrapDelegate 按换行后的行数计算，这里不写死 sizeHint
             item.setSizeHint(QSize(-1, -1))
         else:
@@ -893,7 +1055,7 @@ class MainWindow(QWidget):
         self._msg_timer.stop()
         self.progress.setRange(0, 0)   # 忙态（不确定进度）
         self.progress.setVisible(True)
-        self.bottom_row.setVisible(True)
+        self._show_bottom_row()
         self.progress_label.setText(tr("正在加载预览 0s"))
         self._loading_timer.start()
         if not ffmpeg_available():
@@ -923,6 +1085,9 @@ class MainWindow(QWidget):
         # 未就绪时调过会丢）
         self._mpv_queue.put(("gain", self._preview_gain))
         self._mpv_queue.put(("aid", self._audio_track_ordinal))
+        self._populate_subtitle_tracks(path)   # 枚举字幕轨，填充下拉（仅预览）
+        self._mpv_queue.put(("sid", self._sub_track_ordinal))
+        self._mpv_queue.put(("subvis", self._sub_visibility))
         # 恢复该文件的裁切参数（人性化：跨文件保留各自设置）
         job = self.file_jobs.get(path, {})
         self.timeline.set_duration(r.duration, min_span_sec=1.0 / r.fps)
@@ -1005,6 +1170,195 @@ class MainWindow(QWidget):
                 ordn = -1
             self._audio_track_ordinal = ordn
         self._mpv_queue.put(("aid", self._audio_track_ordinal))
+
+    # -- 字幕：预览轨道切换 + 可见性 -----------------------------------------
+    def _probe_subtitle_tracks(self, path: str) -> list[dict]:
+        """ffprobe 列出所有字幕流（index/codec/language/title），顺序即字幕轨序号。"""
+        try:
+            out = subprocess.run(
+                ["ffprobe", "-v", "error", "-select_streams", "s",
+                 "-show_entries", "stream=index,codec_name:stream_tags=language,title",
+                 "-of", "json", path],
+                capture_output=True, text=True, timeout=30, encoding="utf-8", errors="replace",
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0)).stdout
+            return json.loads(out).get("streams", [])
+        except Exception:
+            return []
+
+    def _populate_subtitle_tracks(self, path: str) -> None:
+        """枚举字幕轨填充下拉（仅影响预览；导出画面由 ffmpeg 抽帧，不含字幕）。
+
+        下拉第 0 项 = 关闭字幕；之后每项对应一条字幕流(序号 = 下拉索引-1)。
+        默认选第一条字幕轨并显示（与播放器习惯一致），CC 按钮控制可见性。
+        """
+        combo = self.sub_combo
+        combo.blockSignals(True)
+        combo.clear()
+        tracks = self._probe_subtitle_tracks(path)
+        if not tracks:
+            self._sub_track_ordinal = -1
+            combo.addItem(tr("无字幕"))
+            combo.setEnabled(False)
+            self.sub_btn.setEnabled(False)
+            combo.blockSignals(False)
+            return
+        combo.setEnabled(True)
+        self.sub_btn.setEnabled(True)
+        combo.addItem(tr("关闭字幕"))
+        codec_names = {"subrip": "SRT", "hdmv_pgs_subtitle": "PGS", "dvd_subtitle": "VobSub",
+                       "ass": "ASS", "ssa": "SSA", "mov_text": "TX3G"}
+        for i, t in enumerate(tracks):
+            label = tr("字幕 {}").format(i + 1)
+            codec = codec_names.get(t.get("codec_name"), t.get("codec_name"))
+            if codec:
+                label += f" · {codec}"
+            tags = t.get("tags") or {}
+            if tags.get("title"):
+                label += f" · {tags['title']}"
+            lang = tags.get("language", "und")
+            if lang and lang != "und":
+                label += f" · {lang}"
+            combo.addItem(label)
+        combo.setCurrentIndex(1)          # 默认显示第一条字幕轨
+        self._sub_track_ordinal = 0
+        self.sub_btn.setChecked(True)     # 默认可见（toggled 在此触发推送 subvis）
+        combo.blockSignals(False)
+
+    def _on_sub_combo_changed(self, idx: int) -> None:
+        """用户切换字幕轨：idx==0 表示关闭字幕，其余 = 字幕流序号(idx-1)。"""
+        self._sub_track_ordinal = idx - 1 if idx > 0 else -1
+        self._mpv_queue.put(("sid", self._sub_track_ordinal))
+
+    def _on_sub_visibility_toggled(self, on: bool) -> None:
+        """CC 按钮：字幕可见性开关（与轨道选择相互独立，仅预览）。"""
+        self._sub_visibility = bool(on)
+        self._mpv_queue.put(("subvis", self._sub_visibility))
+
+    # -- 全屏：视频画面铺满整屏，底部悬浮条（裁切条 + 导出）鼠标靠近底部唤出 --
+    FS_BAR_REVEAL = 260   # 鼠标距屏幕底部多少像素内唤出悬浮条
+
+    def _toggle_fullscreen(self) -> None:
+        if self.isFullScreen():
+            self._exit_fullscreen()
+        else:
+            self._enter_fullscreen()
+
+    def _enter_fullscreen(self) -> None:
+        win = self.window()
+        if win.isFullScreen() or self._fs_saved_vis:
+            return   # 已在全屏 / 已处于隐藏流程：防重复进入（重复会把"已隐藏"
+                     # 也记进还原表，退出时界面回不来）
+        self._fs_prev_state = win.windowState()
+        self._fs_status_set("")   # 悬浮条状态文字从空开始
+        # 时间轴（裁切条）临时移入底部悬浮条，退出时放回原位（原位于播放控制
+        # 行之后——用邻居锚点定位，layout index 在移动中不可靠）
+        self._fs_tl_anchor = self.tool_row_host
+        self._fs_tl_lay.addWidget(self.timeline)
+        # 全屏画面习惯：边距归零（画面顶满屏幕边缘）；裁切框默认隐藏（拖拽
+        # 新建会显示、双击再隐藏）——只隐藏绘制，裁切数据不动，导出仍按框选
+        self.preview.fs_crop_on_demand = True
+        self.preview._overlay.fs_hidden = True
+        self.preview._overlay.update()
+        self.preview.video_margin = 0
+        self.timeline.fs_translucent = True
+        self.preview._update_video_geometry()
+        overlay = self.preview._overlay
+        # 先全量记录、再统一隐藏：findChildren 是父在子前的顺序，若边遍历边隐藏，
+        # 父控件隐藏后子控件的 isVisible() 全部变 False，退出时界面就回不来了。
+        # 记录用 isVisibleTo(parent)：只看自身开关，不受父链影响。
+        # 保留：预览自身与它的祖先链（centerPanel/splitter——隐藏会断掉预览的
+        # 父链导致布局塌陷）、裁切框浮层、悬浮条及其子控件（时间轴已属它）。
+        targets = [
+            w for w in self.findChildren(QWidget)
+            if not (w is self.preview or w.isAncestorOf(self.preview)
+                    or w is overlay or overlay.isAncestorOf(w)
+                    or w is self._fs_bar or self._fs_bar.isAncestorOf(w))
+        ]
+        self._fs_saved_vis = [(w, w.isVisibleTo(w.parentWidget())) for w in targets]
+        for w in targets:
+            w.setVisible(False)
+        # QSplitter 对 pane 显隐不会自动让出空间（实测预览列保持原宽），
+        # refresh() 强制按新可见性重算分配；再延一拍兜底布局的异步处理
+        self._split.refresh()
+        QTimer.singleShot(60, self._split.refresh)
+        win.showFullScreen()
+        g = (self.screen() or win.screen()).geometry()
+        self._fs_bar.move(g.x(), g.bottom() - self._fs_bar.height() + 1)
+        self._fs_bar.setFixedWidth(g.width())
+        self._fs_poll.start(120)
+
+    def _exit_fullscreen(self) -> None:
+        self._fs_poll.stop()
+        self._fs_bar.hide()
+        self._fs_status_timer.stop()
+        if not self._fs_saved_vis:
+            return   # 未处于全屏隐藏流程：Esc 常驻快捷键，按了无副作用
+        # 恢复常规画面：时间轴放回原位（播放控制行之后）、边距还原、裁切框
+        # 恢复显示（框数据全程未动，导出数据一致）
+        self.timeline.fs_translucent = False
+        self.preview.fs_crop_on_demand = False
+        self.preview._overlay.fs_hidden = False
+        self.preview._overlay.update()
+        self._fs_status_set("")
+        self.preview.video_margin = PreviewWidget.VIDEO_MARGIN
+        anchor = getattr(self, "_fs_tl_anchor", None)
+        idx = self._center_lay.indexOf(anchor) + 1 if anchor is not None \
+            else self._center_lay.count()
+        self._center_lay.insertWidget(idx, self.timeline)
+        self.timeline.setVisible(True)
+        self.preview._update_video_geometry()
+        for w, vis in reversed(self._fs_saved_vis):
+            w.setVisible(vis)
+        self._fs_saved_vis = []
+        # 全屏期间导出/加载已结束：不留一条恢复出来的满格进度条（进全屏时它
+        # 恰好是可见的，退出后就成了假进度）
+        if not (self.worker and self.worker.isRunning()):
+            self.progress.setVisible(False)
+        win = self.window()
+        if win.isFullScreen():   # 正常退出：还原进入前的最大化/常规状态
+            prev = self._fs_prev_state
+            win.setWindowState(Qt.WindowMaximized if prev & Qt.WindowMaximized
+                               else Qt.WindowNoState)
+
+    def _poll_fs_bar(self) -> None:
+        """全屏时轮询鼠标位置：靠近屏幕底部唤出悬浮条，离开即隐藏。"""
+        if not self.isFullScreen():
+            self._fs_poll.stop()
+            self._fs_bar.hide()
+            return
+        scr = self.screen() or self.window().screen()
+        if scr is None:
+            return
+        g = scr.geometry()
+        gp = QCursor.pos()
+        if g.contains(gp) and gp.y() >= g.bottom() - self.FS_BAR_REVEAL:
+            if not self._fs_bar.isVisible():
+                self._fs_bar.move(g.x(), g.bottom() - self._fs_bar.height() + 1)
+                self._fs_bar.show()
+                self._fs_bar.raise_()
+                self._fs_status_place()   # 飘窗跟随悬浮条位置/宽度
+        elif self._fs_bar.isVisible():
+            self._fs_bar.hide()
+
+    def _fs_status_place(self) -> None:
+        """把状态飘窗摆到悬浮条左侧（垂直居中）；无文字时保持隐藏。"""
+        if not self._fs_status.text():
+            return
+        self._fs_status.move(14, (self._fs_bar.height() - self._fs_status.height()) // 2)
+        self._fs_status.raise_()
+
+    def _export_from_fullscreen(self) -> None:
+        """全屏底部条的导出：保持全屏直接导出（导出在后台进行；进度与校验提示
+        都写在悬浮条的飘窗上，不再弹模态框——模态会把窗口踢出全屏）。"""
+        self.export_btn.click()
+
+    def changeEvent(self, e) -> None:
+        # 兜底：模态对话框/Win+D 等外部因素会把窗口踢出全屏态（不经过
+        # _exit_fullscreen），此时隐藏的界面必须自动恢复，否则界面全空无法操作
+        super().changeEvent(e)
+        if (e.type() == QEvent.Type.WindowStateChange
+                and self._fs_saved_vis and not self.isFullScreen()):
+            self._exit_fullscreen()
 
     def _on_mpv_load_failed(self, path: str, err: str) -> None:
         # 用状态栏提示而非模态弹窗：弹窗会阻塞主线程事件循环（播放/预览
@@ -1396,7 +1750,7 @@ class MainWindow(QWidget):
         self.progress.setRange(0, 1000)
         self.progress.setValue(0)
         self.progress.setVisible(True)
-        self.bottom_row.setVisible(True)
+        self._show_bottom_row()
         self.progress_label.setText(tr("正在修复视频索引 Cues…  {}").format(os.path.basename(src)))
         self._remux.start()
 
@@ -1587,12 +1941,12 @@ class MainWindow(QWidget):
         if mode == "name":
             self._name_delegate.wrap_mode = True
             self.file_list.setViewMode(QListWidget.ListMode)
-            self.file_list.setIconSize(QSize(18, 18))
+            self.file_list.setIconSize(QSize(_NameWrapDelegate.ICON_W, _NameWrapDelegate.ICON_H))
             self.file_list.setSpacing(1)
             for i in range(self.file_list.count()):
                 it = self.file_list.item(i)
                 it.setText(os.path.basename(it.data(Qt.UserRole)))
-                it.setTextAlignment(Qt.AlignCenter)
+                it.setTextAlignment(Qt.AlignLeft | Qt.AlignVCenter)
                 it.setIcon(self.file_icons.get(it.data(Qt.UserRole), QIcon()))
                 it.setSizeHint(QSize(-1, -1))   # 清除固定尺寸，行高由 delegate 按换行行数计算
         else:
@@ -1615,16 +1969,23 @@ class MainWindow(QWidget):
 
     ICON_PAD = 6          # 缩略图在 cell 内的内边距（与高亮框之间留呼吸区，边框完整可见）
     ICON_SIDE = 5         # cell 距视口左右边缘的边距（选中框不顶到边框被圆角裁切）
+    ICON_INSET = 5        # 画布内容距 cell 边缘（高亮框线）的内缩：缩略图/名字不压框
     ICON_PAINT_DY = 2     # IconMode 绘制 item 图标时固定从矩形顶部向下偏移 2px，画布内容需上移补偿
+    THUMB_H = 74          # 大图 cell 内缩略图区高度（名字条画在其下方）
     _LONG_EXPORT_GUARD_SEC = 5.0   # 防止误操作：默认禁止导出超过该时长的视频片段（面板可取消勾选）
 
+    def _icon_text_h(self) -> int:
+        """大图 cell 里缩略图下方的文件名区高度（最多两行，放不下省略号截断）"""
+        return QFontMetrics(self._name_delegate._name_font()).height() * 2 + 6
+
     def _icon_item_size(self) -> tuple[int, int]:
-        """大图 item 尺寸：宽度按视口铺满整行（网格整体居中），预留左右边距"""
-        w, h = 132, 74
+        """大图 item 尺寸：宽度按视口铺满整行（网格整体居中）；
+        高度=上下内缩 + 缩略图 + 名字条，内容整体落在高亮框线内侧"""
+        w = 132
         vw = max(1, self.file_list.viewport().width())
         cols = max(1, vw // (w + 8))
         cell_w = (vw - 2 * self.ICON_SIDE - 8 * (cols - 1)) // cols
-        return max(w, cell_w), h
+        return max(w, cell_w), self.ICON_INSET + self.THUMB_H + self._icon_text_h() + self.ICON_INSET
 
     def _recalc_icon_items(self) -> None:
         if self._view_mode == "name" or not self.file_list:
@@ -1645,23 +2006,49 @@ class MainWindow(QWidget):
         # 没缩略图的项会残留列表模式留下的 (-1,-1) 尺寸，导致 IconMode 网格整体
         # 塌陷成极小的格子、挤成一排（滚动异常）。setUniformItemSizes(True) 依赖
         # 等尺寸退化，这里保证每一项都是 (w,h)。
-        w, h = self._icon_item_size()
-        item.setSizeHint(QSize(w, h))
+        w, cell_h = self._icon_item_size()
+        item.setSizeHint(QSize(w, cell_h))
         if icon is None:
             item.setIcon(QIcon())
             return
         pad = self.ICON_PAD
-        content_w, content_h = max(2, w - 2 * pad), max(2, h - 2 * pad)
+        inset = self.ICON_INSET
+        text_h = cell_h - self.THUMB_H - 2 * inset
+        dpr = self.file_list.devicePixelRatioF() or 1.0
+        # 画布按设备像素建（setDevicePixelRatio），名字文字在高分屏才不发虚；
+        # 内容整体内缩 inset：缩略图与名字都落在高亮框线内侧，不压边框
+        canvas = QPixmap(max(2, round(w * dpr)), max(2, round(cell_h * dpr)))
+        canvas.setDevicePixelRatio(dpr)
+        canvas.fill(Qt.transparent)
+        p = QPainter(canvas)
+        content_w, content_h = max(2, w - 2 * (inset + pad)), max(2, self.THUMB_H - 2 * pad)
         # 等比缩放完整显示（不裁切内容），在格子内居中
         # 注意：IconMode 会把 item 图标从矩形顶部往下 ICON_PAINT_DY 处绘制
         #（QSS 边框无关，实测固定偏移），内容需上移同样距离才在高亮框内视觉居中
+        # icon.pixmap 在高 DPI 返回带 dpr 的物理像素 pixmap，先归一到 dpr=1，
+        # scaled 的结果才是确定的逻辑尺寸（否则缩略图在高分屏被缩小 1/dpr）
         src = icon.pixmap(110, 62)
+        src.setDevicePixelRatio(1.0)
         pm = src.scaled(content_w, content_h, Qt.KeepAspectRatio, Qt.SmoothTransformation)
-        canvas = QPixmap(w, h)
-        canvas.fill(Qt.transparent)
-        p = QPainter(canvas)
-        p.drawPixmap(pad + (content_w - pm.width()) // 2,
-                     pad + (content_h - pm.height()) // 2 - self.ICON_PAINT_DY, pm)
+        p.drawPixmap(inset + pad + (content_w - pm.width()) // 2,
+                     inset + pad + (content_h - pm.height()) // 2 - self.ICON_PAINT_DY, pm)
+        # 文件名：缩略图下方最多两行，按分隔符折行（Qt TextWordWrap 拆不动
+        # 无空格长词）；两行仍放不下时第二行省略号截断。字体与列表模式同为
+        # 半尺寸的 _name_font，两种模式观感一致。
+        nf = self._name_delegate._name_font()
+        fm = QFontMetrics(nf)
+        p.setFont(nf)
+        strip_w = max(10, w - 2 * (inset + pad))
+        lines = self._name_delegate._wrap(os.path.basename(path), strip_w, fm)
+        if len(lines) > 2:
+            lines = lines[:2]
+            lines[1] = fm.elidedText(lines[1] + "…", Qt.ElideRight, strip_w)
+        p.setPen(QColor(style.TEXT))
+        line_h = fm.height()
+        ty = inset + self.THUMB_H + max(0, (text_h - len(lines) * line_h) // 2)
+        for i, ln in enumerate(lines):
+            p.drawText(QRectF(inset + pad, ty + i * line_h, strip_w, line_h),
+                       Qt.AlignHCenter | Qt.AlignVCenter, ln)
         p.end()
         item.setIcon(QIcon(canvas))
 
@@ -1997,10 +2384,10 @@ class MainWindow(QWidget):
         （含视频 / 含声音）→ 走 _jobs_for 统一分发。全不选则提示。
         """
         if not self.reader:
-            QMessageBox.information(self, tr("提示"), tr("请先导入并打开一个视频"))
+            self._notice(tr("请先导入并打开一个视频"))
             return
         if not self.panel.has_export_selection():
-            QMessageBox.information(self, tr("提示"), tr("请至少勾选一种导出内容（视频/图片/声音）"))
+            self._notice(tr("请至少勾选一种导出内容（视频/图片/声音）"))
             return
         if self.panel.wants_image() and not self.panel.wants_video() and not self.panel.wants_audio():
             self.export_frame()
@@ -2018,17 +2405,17 @@ class MainWindow(QWidget):
         for j in jobs:
             # 允许恰好 5 秒：加 1ms 容差，避免时间轴百分比换算产生的浮点越界(如 5.0001s)误拦
             if j.kind == "segment" and j.duration() > self._LONG_EXPORT_GUARD_SEC + 0.001:
-                QMessageBox.warning(
-                    self, tr("已阻止导出"),
-                    tr("当前选区时长 {:.1f}s，超过 {:.0f}s 上限，已取消导出。\n"
-                       "（确需导出长片段时，请取消勾选“超过 5 秒禁止导出”）")
-                    .format(j.duration(), self._LONG_EXPORT_GUARD_SEC))
+                self._notice(
+                    tr("已阻止导出：选区时长 {:.1f}s 超过 {:.0f}s 上限，"
+                       "可取消勾选“超过 5 秒禁止导出”后重试")
+                    .format(j.duration(), self._LONG_EXPORT_GUARD_SEC),
+                    tr("已阻止导出"), warn=True)
                 return False
         return True
 
     def export_current(self) -> None:
         if not self.reader:
-            QMessageBox.information(self, tr("提示"), tr("请先导入并打开一个视频"))
+            self._notice(tr("请先导入并打开一个视频"))
             return
         if not self._ensure_output_dir():
             return
@@ -2069,7 +2456,7 @@ class MainWindow(QWidget):
 
     def _start_queue(self, jobs: list[CropJob]) -> None:
         if self.worker is not None and self.worker.isRunning():
-            QMessageBox.information(self, tr("提示"), tr("已有任务在运行，请先停止"))
+            self._notice(tr("已有任务在运行，请先停止"))
             return
         self._worker_queue = jobs
         self.worker = FFmpegWorker(jobs, self)
@@ -2081,20 +2468,28 @@ class MainWindow(QWidget):
         self.progress.setRange(0, 1000)
         self.progress.setVisible(True)
         self.progress.setValue(0)
-        self.bottom_row.setVisible(True)
+        self._show_bottom_row()
         self._msg_timer.stop()
         self.progress_label.setText(tr("准备中…"))
         self._set_exporting(True)
+        self._fs_status_show(tr("开始导出…"), 4000)
         self.worker.start()
 
     def _set_exporting(self, on: bool) -> None:
-        for b in (self.import_btn, self.outdir_btn, self.export_btn):
+        for b in (self.import_btn, self.outdir_btn, self.export_btn, self._fs_export_btn):
             b.setEnabled(not on)
+        if not on:
+            self._fs_export_btn.setText(tr("✂ 导出"))
 
     def _on_progress(self, idx: int, total: int, pct: float) -> None:
         overall = (idx + pct) / max(1, total)
         self.progress.setValue(int(overall * 1000))
         self.progress_label.setText(tr("正在裁切 {}/{}").format(idx + 1, total))
+        # 全屏时进度写在悬浮条上（底栏此时不可显示，否则会重排抖动）
+        txt = tr("正在导出  {}%").format(int(overall * 100))
+        if total > 1:
+            txt += tr("   ({}/{})").format(idx + 1, total)
+        self._fs_status_show(txt, 60000)
 
     def _on_worker_status(self, msg: str) -> None:
         self._msg(msg)
@@ -2166,10 +2561,12 @@ class MainWindow(QWidget):
 #   再自己画图标和换行文本（避免样式把单行文本也画出来）。
 # ---------------------------------------------------------------------------
 class _NameWrapDelegate(QStyledItemDelegate):
-    ICON_W = 18      # 名称视图行首缩略图尺寸（与 name 视图 iconSize 一致）
+    ICON_W = 64      # 名称视图行首缩略图尺寸（与 name 视图 iconSize 一致）
+    ICON_H = 36      # 缩略图 110x62 等比缩到 64 宽 → 36 高（16:9 附近）
     ICON_GAP = 6     # 图标与文本间距
+    PAD_H = 8        # 内容（图标/文本）距行左右高亮框线的内缩
     PAD_V = 6        # 文本区上下内边距（加大行高）
-    MIN_H = 32       # 最小行高（短名/空名也有足够高度）
+    MIN_H = 48       # 最小行高：保证 36px 缩略图 + 上下内边距
     _CACHE_MAX = 2048
     # 断行分隔符：在空白 / _ . - / ( ) [ ] 处断，避免把单词/文件名从中间截断
     _BREAK_RE = re.compile(r'(\s+|[._\-/\\()\[\]])')
@@ -2179,6 +2576,16 @@ class _NameWrapDelegate(QStyledItemDelegate):
         self._view = view
         self.wrap_mode = False
         self._cache: dict[tuple, list[str]] = {}
+
+    def _name_font(self) -> QFont:
+        """文件名专用字体：视图字体的一半（列表/大图两种模式共用，保证行高
+        计算 sizeHint 与实际绘制一致）。"""
+        f = self._view.font()
+        if f.pointSizeF() > 0:
+            f.setPointSizeF(f.pointSizeF() / 2)
+        elif f.pixelSize() > 1:
+            f.setPixelSize(max(1, f.pixelSize() // 2))
+        return f
 
     def _wrap(self, text: str, width: int, fm) -> list[str]:
         key = (text, width, fm.height())
@@ -2215,8 +2622,10 @@ class _NameWrapDelegate(QStyledItemDelegate):
 
     def sizeHint(self, option, index) -> QSize:
         if self.wrap_mode and index.data(Qt.DisplayRole):
-            width = max(40, self._view.viewport().width() - self.ICON_W - self.ICON_GAP - 4)
-            fm = option.fontMetrics
+            # 与 paint 的可用文本宽一致：视口宽 - 左内缩 - 图标 - 间距 - 右内缩
+            width = max(40, self._view.viewport().width()
+                        - self.PAD_H - self.ICON_W - self.ICON_GAP - self.PAD_H)
+            fm = QFontMetrics(self._name_font())
             lines = self._wrap(index.data(Qt.DisplayRole), width, fm)
             # 宽度 0：ListMode 行由视图撑满整列，避免出现横向滚动条
             return QSize(0, max(self.MIN_H, len(lines) * fm.height() + 2 * self.PAD_V))
@@ -2244,14 +2653,29 @@ class _NameWrapDelegate(QStyledItemDelegate):
 
             icon = index.data(Qt.DecorationRole)
             if icon and not icon.isNull():
-                ipm = icon.pixmap(self.ICON_W, self.ICON_W)
-                painter.drawPixmap(rect.left() + 2, rect.top() + (rect.height() - ipm.height()) // 2, ipm)
+                ipm = icon.pixmap(self.ICON_W, self.ICON_H)
+                # pixmap 请求 (w,h) 在高 DPI 下返回物理像素尺寸（dpr>1），
+                # 垂直居中必须换算回逻辑高度，否则图标顶到行首上边框
+                ih = ipm.height() / (ipm.devicePixelRatio() or 1.0)
+                painter.drawPixmap(rect.left() + self.PAD_H,
+                                   rect.top() + (rect.height() - ih) // 2, ipm)
             text = index.data(Qt.DisplayRole) or ""
-            tleft = rect.left() + self.ICON_W + self.ICON_GAP
-            tw = max(10, rect.width() - (tleft - rect.left()) - 4)
+            tleft = rect.left() + self.PAD_H + self.ICON_W + self.ICON_GAP
+            tw = max(10, rect.width() - (tleft - rect.left()) - self.PAD_H)
             painter.setPen(QColor(style.TEXT if opt.state & QStyle.State_Selected else style.TEXT_SECONDARY))
-            painter.drawText(QRectF(tleft, rect.top(), tw, rect.height()),
-                             Qt.AlignCenter | Qt.TextWordWrap, text)
+            # 手动断行绘制：Qt 的 TextWordWrap 不拆无空格长词（文件名常无空格，
+            # 会整行截断），用与 sizeHint 相同的 _wrap 按分隔符折行后逐行画
+            name_font = self._name_font()
+            painter.setFont(name_font)
+            fm = QFontMetrics(name_font)
+            lines = self._wrap(text, int(tw), fm)
+            line_h = fm.height()
+            ty = rect.top() + max(0, (rect.height() - len(lines) * line_h) // 2)
+            for i, ln in enumerate(lines):
+                if ty + i * line_h > rect.bottom():
+                    break   # 行数超出 sizeHint 预留高度时不再画（正常不会发生）
+                painter.drawText(QRectF(tleft, ty + i * line_h, tw, line_h),
+                                 Qt.AlignLeft | Qt.AlignVCenter, ln)
         else:
             super().paint(painter, option, index)
         if is_new:

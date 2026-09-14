@@ -234,6 +234,7 @@ class CropOverlay(QWidget):
         self._vr_w = 0.0
         self._vr_h = 0.0
         self.hide()
+        self.fs_hidden = False   # 全屏模式：只隐藏框的绘制，不影响裁切数据
 
     # -- 几何同步 ---------------------------------------------------------
     def sync_geometry(self) -> None:
@@ -325,6 +326,8 @@ class CropOverlay(QWidget):
         ]
 
     def paintEvent(self, _e) -> None:
+        if self.fs_hidden:
+            return   # 全屏"无框"模式：只隐藏绘制，裁切数据仍在
         pv = self._preview
         p = QPainter(self)
         p.setRenderHint(QPainter.Antialiasing)
@@ -416,6 +419,7 @@ class PreviewWidget(QWidget):
         self._drag_box = QRectF()
         self._drag_start = QPointF()
         self._drag_ratio = 1.0
+        self._crop_before_new = QRectF()   # 新建拖拽起点的框（过小误触时恢复用）
         self._zoom = 1.0               # 预览滚轮缩放倍率
         self._view_ox = 0.0            # 缩放后的平移偏移
         self._view_oy = 0.0
@@ -427,6 +431,10 @@ class PreviewWidget(QWidget):
         self._video_layer = _VideoWidget(self)
         self._video_layer.hide()   # 无视频时不显示（未渲染的原生窗口会露出白框）
         self._overlay = CropOverlay(self)
+        # 全屏模式（由主窗口在进出全屏时开关）：边距归零让画面顶满屏幕边缘；
+        # 裁切框默认不画（拖拽新建、双击清除），退出全屏由主窗口恢复原框
+        self.fs_crop_on_demand = False
+        self.video_margin = self.VIDEO_MARGIN
         self.setMinimumSize(480, 270)
         self.setFocusPolicy(Qt.StrongFocus)
         self.setMouseTracking(True)
@@ -454,7 +462,7 @@ class PreviewWidget(QWidget):
         if not self._reader or not self._reader.width:
             return QRectF()
         w, h = self._reader.width, self._reader.height
-        m = self.VIDEO_MARGIN
+        m = self.video_margin   # 常规 VIDEO_MARGIN；全屏时由主窗口置 0 顶满屏幕
         vw, vh = max(1, self.width() - 2 * m), max(1, self.height() - 2 * m)
         scale = min(vw / w, vh / h)
         rw, rh = w * scale, h * scale
@@ -589,6 +597,8 @@ class PreviewWidget(QWidget):
         self._crop = self._clamp_crop(QRectF(int(round(r.x())), int(round(r.y())),
                                              int(round(r.width())), int(round(r.height()))))
         self._overlay.update()   # 浮层实时跟随
+        if self.fs_crop_on_demand:
+            self._overlay.fs_hidden = False   # 全屏下拖出新框即恢复显示
         self._emit_crop()
 
     def set_crop_size(self, w: int, h: int) -> None:
@@ -834,6 +844,7 @@ class PreviewWidget(QWidget):
                 self._drag_box = sr
         else:
             self._drag = ("new", None)  # 空白处拖拽直接新建裁剪框
+            self._crop_before_new = self._crop   # 过小误触时恢复拖拽前的框
 
     def mouseMoveEvent(self, e) -> None:
         if not self._drag:
@@ -936,9 +947,14 @@ class PreviewWidget(QWidget):
     def mouseReleaseEvent(self, _e) -> None:
         was_new = self._drag and self._drag[0] == "new"
         if was_new and self._crop.width() < self.NEW_BOX_MIN:
-            # 过小的新框视为误操作，恢复全画面
+            # 过小的新框视为误操作：常规模式恢复全画面；全屏模式恢复拖拽前
+            # 的框并保持隐藏（不误改导出所用的裁切数据）
             if self._reader:
-                self._crop = QRectF(0, 0, self._reader.width, self._reader.height)
+                if self.fs_crop_on_demand:
+                    self._crop = self._crop_before_new
+                    self._overlay.fs_hidden = True
+                else:
+                    self._crop = QRectF(0, 0, self._reader.width, self._reader.height)
         self._drag = None
         self.releaseMouse()
         self._emit_crop()   # 拖拽结束，同步面板与信息
@@ -948,6 +964,17 @@ class PreviewWidget(QWidget):
         if self._reader:
             # 双击参考线删除该条；双击其余位置恢复全画面
             if self._remove_guide_at(e.position()):
+                return
+            if self.fs_crop_on_demand:
+                # 全屏模式：双击隐藏裁切框（纯画面查看）。裁切数据保留——
+                # 导出仍按最后一次框选内容；拖拽画新框会重新显示。
+                # 同时取消 press 阶段建立的"新建框"拖拽态，避免随后的
+                # release 把框重置回全画面
+                self._overlay.fs_hidden = True
+                self._drag = None
+                if self.mouseGrabber() is self:
+                    self.releaseMouse()
+                self._overlay.update()
                 return
             self.set_crop(QRectF(0, 0, self._reader.width, self._reader.height))
 
@@ -1072,6 +1099,7 @@ class TimelineWidget(QWidget):
         self._press_x = 0.0                 # 按下位置，用于区分“点击跳转”和“拖动平移”
         self.setMinimumHeight(84)
         self.setMouseTracking(True)
+        self.fs_translucent = False   # 全屏悬浮条模式：不铺底色、轨道半透明
 
     # -- 状态 -------------------------------------------------------------
     def set_duration(self, dur: float, min_span_sec: float | None = None) -> None:
@@ -1197,7 +1225,8 @@ class TimelineWidget(QWidget):
         p = QPainter(self)
         p.setRenderHint(QPainter.Antialiasing)
         w, h = self.width(), self.height()
-        p.fillRect(self.rect(), QColor(style.BG))
+        if not self.fs_translucent:
+            p.fillRect(self.rect(), QColor(style.BG))   # 全屏悬浮条内不铺底色（半透明）
         if self._duration <= 0:
             p.setPen(QColor(style.TEXT_MUTED))
             p.drawText(self.rect(), Qt.AlignCenter, tr("时间轴"))
@@ -1207,12 +1236,15 @@ class TimelineWidget(QWidget):
         in_x = self._x_at(self._in_pct)
         out_x = self._x_at(self._out_pct)
 
-        # 1) 轨道：纯色圆角颜色条，选区之外压暗
+        # 1) 轨道：纯色圆角颜色条，选区之外压暗（悬浮条模式带 alpha 透出画面）
+        base = QColor(style.SURFACE_2)
+        if self.fs_translucent:
+            base.setAlpha(150)
         path = QPainterPath()
         path.addRoundedRect(sr, 6, 6)
         p.save()
         p.setClipPath(path)
-        p.fillRect(sr, QColor(style.SURFACE_2))
+        p.fillRect(sr, base)
         dim = QColor(6, 8, 12, 150)
         p.fillRect(QRectF(sr.left(), sr.top(), max(0.0, in_x - sr.left()), sr.height()), dim)
         p.fillRect(QRectF(out_x, sr.top(), sr.right() - out_x, sr.height()), dim)
@@ -1411,6 +1443,11 @@ class LeftPanel(QWidget):
         card, c_lay = _card(tr("裁剪尺寸"))
         row = QHBoxLayout()
         row.setSpacing(5)
+        # ＋：把当前宽高存为预设（原在预设卡片底部，移到宽标签左侧）
+        self.add_preset_btn = QToolButton()
+        self.add_preset_btn.setText("＋")
+        self.add_preset_btn.setToolTip(tr("将当前尺寸存为预设"))
+        row.addWidget(self.add_preset_btn)
         self.cw = QSpinBox()
         self.cw.setRange(2, 99999)
         self.cw.setValue(1920)
@@ -1455,13 +1492,6 @@ class LeftPanel(QWidget):
         self.preset_grid = QGridLayout()
         self.preset_grid.setSpacing(5)
         p_lay.addLayout(self.preset_grid)
-        add_row = QHBoxLayout()
-        self.add_preset_btn = QToolButton()
-        self.add_preset_btn.setText("＋")
-        self.add_preset_btn.setToolTip(tr("将当前尺寸存为预设"))
-        add_row.addWidget(self.add_preset_btn)
-        add_row.addStretch(1)
-        p_lay.addLayout(add_row)
         lay.addWidget(card)
 
         # --- 帧率 ---
@@ -1615,9 +1645,15 @@ class LeftPanel(QWidget):
         self.img_format.currentIndexChanged.connect(self._on_export_kind_changed)
         self._on_export_kind_changed()
 
-        # 固定宽度按内容自适应：宽度取滚动区内容的最小宽度+边距，否则内容比面板
-        # 宽会被裁掉（右侧被遮挡）；固定后拖分割器也不会把面板压缩到内容以下。
-        self.setFixedWidth(self.sizeHint().width() + 8)
+        # 宽度自适应内容：上限取内容宽度（拖分割器加宽无意义）。下限取内容
+        # 最小宽 + 外边距 + 垂直滚动条宽——分割器再挤压也不会小于它，否则
+        # 滚动区（横向滚动条已关）会把超出部分直接裁掉（右侧被窗口边框遮挡
+        # 的问题）；窗口过小时的完整可见由 main 的自动整体缩放兜底。
+        sb_w = scroll.verticalScrollBar().sizeHint().width()
+        extra = (scroll.contentsMargins().left() + scroll.contentsMargins().right()
+                 + outer.contentsMargins().left() + outer.contentsMargins().right() + sb_w)
+        self.setMinimumWidth(body.minimumSizeHint().width() + extra)
+        self.setMaximumWidth(self.sizeHint().width() + 8)
 
     def wants_video(self) -> bool:
         return self.chk_video.isChecked()

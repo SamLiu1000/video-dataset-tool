@@ -574,6 +574,42 @@ class MvpPlayer:
             except Exception:
                 pass
 
+    def _subtitle_track_sid(self, ordinal: int):
+        """第 ordinal 条字幕流的 mpv sid（0 起）；-1 → 'no'（关闭）；越界 → None。"""
+        try:
+            tl = self._mpv.track_list or []
+            subs = [t for t in tl if isinstance(t, dict) and t.get("type") == "sub"]
+            if ordinal is None or ordinal < 0:
+                return "no"
+            if ordinal < len(subs):
+                return subs[ordinal].get("id")
+            return None
+        except Exception:
+            return None
+
+    def set_subtitle_track(self, ordinal: int) -> None:
+        """预览字幕切到第 ordinal 条字幕流（0 起；-1=关闭）。mpv 原生把字幕
+        渲染进 --wid 视频画面，预览直接可见。"""
+        with self._lock:
+            if self._mpv is None:
+                return
+            try:
+                sid = self._subtitle_track_sid(ordinal)
+                if sid is not None:
+                    self._mpv["sid"] = sid
+            except Exception:
+                pass
+
+    def set_sub_visibility(self, visible: bool) -> None:
+        """预览字幕可见性开关（mpv sub-visibility，与轨道选择相互独立）。"""
+        with self._lock:
+            if self._mpv is None:
+                return
+            try:
+                self._mpv["sub-visibility"] = bool(visible)
+            except Exception:
+                pass
+
     def is_playing(self) -> bool:
         with self._lock:
             return self._playing
@@ -761,6 +797,12 @@ class MpvWorker(QThread):
                 elif kind == "aid":
                     if self._player is not None:
                         self._player.set_audio_track(item[1])  # 预览音轨(序号)
+                elif kind == "sid":
+                    if self._player is not None:
+                        self._player.set_subtitle_track(item[1])  # 预览字幕轨(序号,-1=关)
+                elif kind == "subvis":
+                    if self._player is not None:
+                        self._player.set_sub_visibility(bool(item[1]))  # 字幕可见性
             except Exception:
                 pass
         # 退出循环（收到 None 关闭信号）：释放主播放器。
