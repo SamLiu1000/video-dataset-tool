@@ -480,7 +480,9 @@ class MainWindow(QWidget):
         tl_host = QWidget()
         self._fs_tl_lay = QHBoxLayout(tl_host)
         self._fs_tl_lay.setContentsMargins(0, 10, 12, 10)
-        self._fs_tl_lay.addWidget(self.timeline)
+        # 时间轴此时仍在主界面 c_lay 中——这里绝不能 addWidget 提前把它挪进
+        # 悬浮条（否则启动后裁切条藏在隐藏的悬浮条里"消失"）；移入只在
+        # _enter_fullscreen 里做，退出时放回 c_lay。
         fs_lay.addWidget(tl_host, 1)
         # 全屏状态文字：替代底栏进度行与模态弹窗（模态会踢出全屏态）。
         # 不进布局——浮在悬浮条左侧（飘窗式提示），不占时间轴/导出按钮的宽度，
