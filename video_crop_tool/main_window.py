@@ -78,6 +78,8 @@ from .core import (
 from .mpv_player import MpvWorker, ffmpeg_frame
 from . import settings
 from .widgets import LeftPanel, PreviewWidget, SpeedWidget, TimelineWidget
+
+APP_VERSION = "1.0.1"
 from . import i18n
 from .i18n import tr
 
@@ -328,6 +330,12 @@ class MainWindow(QWidget):
         self.lang_btn.setToolTip(tr("切换界面语言（中 / EN）"))
         self.lang_btn.clicked.connect(self._toggle_lang)
         bar.addWidget(self.lang_btn)
+        # 版本号：只读展示，随工具栏右侧其他元素排列
+        self.version_label = QLabel(f"v{APP_VERSION}")
+        self.version_label.setStyleSheet(
+            f"color: {style.TEXT_MUTED}; padding: 0 6px; font-size: 12px;")
+        self.version_label.setFixedHeight(30)
+        bar.addWidget(self.version_label)
         root.addWidget(toolbar)
 
         # 中部：预览+时间轴 | 文件列表 | 参数设置（参数面板移到了最右）

@@ -38,6 +38,9 @@ _EN = {
     "按右侧“导出选项”的当前模式导出（视频/图片/音频）":
         "Export using the mode selected in the Export Options on the right (video / image / audio)",
     "切换界面语言（中 / EN）": "Switch interface language (CN / EN)",
+    "全屏": "Fullscreen",
+    "视频画面全屏（裁切框保留；鼠标移到底部出现时间轴/导出；Esc 退出）":
+        "Fullscreen video (crop box kept; move mouse to bottom for timeline/export; Esc to exit)",
     "│ 竖参考线": "│ V-Guide",
     "─ 横参考线": "─ H-Guide",
     "清除参考线": "Clear Guides",
